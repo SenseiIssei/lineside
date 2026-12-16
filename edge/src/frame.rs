@@ -2,6 +2,7 @@
 
 use image::RgbImage;
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// One captured camera frame.
@@ -12,6 +13,9 @@ pub struct Frame {
     /// Wall clock capture time in Unix milliseconds, used in events.
     pub ts_ms: u64,
     pub image: RgbImage,
+    /// The camera's own JPEG bytes for `image`, if it delivered one. Forwarded
+    /// to the model unchanged when no resize is needed, which saves an encode.
+    pub jpeg: Option<Vec<u8>>,
     /// Ground truth, only set by the synthetic source. Lets the mock detector
     /// and the end-to-end tests run without a model or a camera.
     pub truth: Option<Vec<Detection>>,
@@ -59,9 +63,28 @@ impl BBox {
     }
 }
 
+/// A class name. Shared, so passing detections around never copies strings.
+pub type Class = Arc<str>;
+
+/// Hands out one shared `Class` per distinct name. A model has a handful of
+/// classes, so a linear scan beats hashing and the table never grows past them.
+#[derive(Default)]
+pub struct Classes(Vec<Class>);
+
+impl Classes {
+    pub fn get(&mut self, name: &str) -> Class {
+        if let Some(c) = self.0.iter().find(|c| &***c == name) {
+            return c.clone();
+        }
+        let c: Class = name.into();
+        self.0.push(c.clone());
+        c
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Detection {
-    pub class: String,
+    pub class: Class,
     pub confidence: f32,
     pub bbox: BBox,
 }
@@ -79,6 +102,15 @@ mod tests {
 
     fn b(cx: f32, cy: f32, w: f32, h: f32) -> BBox {
         BBox { cx, cy, w, h }
+    }
+
+    #[test]
+    fn classes_are_shared_not_copied() {
+        let mut c = Classes::default();
+        let a = c.get("part_ok");
+        let b = c.get("part_ok");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &c.get("part_defect")));
     }
 
     #[test]

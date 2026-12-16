@@ -20,9 +20,8 @@ use crate::source::{self, Source};
 use crate::spool::{ItemMeta, Spool};
 use crate::state::{lock, Counters, Shared, Snapshot, UploaderCmd};
 use crate::tracker::{Tracker, Verdict};
-use crate::{api, imgstats, uploader};
+use crate::{api, codec, imgstats, uploader};
 use anyhow::{Context, Result};
-use image::codecs::jpeg::JpegEncoder;
 use image::RgbImage;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
@@ -212,12 +211,17 @@ fn capture_loop(mut source: Box<dyn Source>, shared: Arc<Shared>, slot: Arc<Slot
     slot.close();
 }
 
+/// The inference thread. One frame at a time, in five steps; each step is a
+/// method so the order reads top to bottom in `process`.
 struct Worker {
     cfg: Config,
     detector: Box<dyn Detector>,
     shared: Arc<Shared>,
     tracker: Tracker,
     sampler: Sampler,
+    fitter: codec::Fitter,
+    /// The bytes the model gets: the camera's own JPEG or our encode. Also
+    /// what goes to the labeling queue, so a sampled frame costs no extra work.
     jpeg: Vec<u8>,
     fps_mark: (Instant, u64),
 }
@@ -227,6 +231,7 @@ impl Worker {
         Self {
             tracker: Tracker::new(cfg.inspection.clone()),
             sampler: Sampler::new(cfg.active_learning.clone()),
+            fitter: codec::Fitter::new(),
             jpeg: Vec::with_capacity(128 * 1024),
             fps_mark: (Instant::now(), 0),
             cfg,
@@ -247,58 +252,81 @@ impl Worker {
     }
 
     fn process(&mut self, frame: Frame) -> Result<()> {
-        let insp = &self.cfg.inspection;
-        let resized = resize_max(frame.image, insp.max_side);
-        self.jpeg.clear();
-        JpegEncoder::new_with_quality(&mut self.jpeg, insp.jpeg_quality).encode_image(&resized)?;
+        let Frame {
+            seq,
+            captured,
+            ts_ms,
+            image,
+            jpeg,
+            truth,
+        } = frame;
+        let image = self.prepare(image, jpeg)?;
+        let Some(dets) = self.infer(&image, truth.as_deref()) else {
+            return Ok(()); // model error, already counted and logged
+        };
+        let min_conf = lock(&self.shared.runtime).min_confidence;
+        let drifting = self.watch_drift(&image, &dets, min_conf);
+        self.count_parts(seq, ts_ms, &dets, min_conf);
+        self.sample_for_labeling(seq, ts_ms, &dets, drifting);
+        self.publish(seq, ts_ms, captured, image, dets);
+        Ok(())
+    }
 
+    /// Brings the frame to model size and fills `self.jpeg`: with the camera's
+    /// own bytes when the size did not change, else with a fresh encode.
+    fn prepare(&mut self, image: RgbImage, camera_jpeg: Option<Vec<u8>>) -> Result<RgbImage> {
+        let insp = &self.cfg.inspection;
+        let size = image.dimensions();
+        let image = self.fitter.fit(image, insp.max_side)?;
+        match camera_jpeg {
+            Some(bytes) if image.dimensions() == size => self.jpeg = bytes,
+            _ => codec::encode(&image, insp.jpeg_quality, &mut self.jpeg)?,
+        }
+        Ok(image)
+    }
+
+    /// Runs the model and keeps the model health and latency up to date.
+    /// `None` on a model error: the frame is skipped, the line keeps running.
+    fn infer(&mut self, image: &RgbImage, truth: Option<&[Detection]>) -> Option<Vec<Detection>> {
         let t0 = Instant::now();
         let result = self.detector.detect(&DetectInput {
             jpeg: &self.jpeg,
-            image: &resized,
-            truth: frame.truth.as_deref(),
+            image,
+            truth,
         });
-        let infer_time = t0.elapsed();
-        let now = now_ms();
-        let dets = match result {
-            Ok(d) => {
-                let recovered = {
-                    let mut st = lock(&self.shared.detector);
-                    let recovered = !st.ok && st.errors > 0;
-                    st.success(now);
-                    recovered
-                };
+        let took = t0.elapsed();
+        let mut health = lock(&self.shared.detector);
+        match result {
+            Ok(dets) => {
+                let recovered = !health.ok && health.errors > 0;
+                health.success(now_ms());
+                drop(health);
                 if recovered {
                     log::info!("model reachable again");
                 }
-                d
+                lock(&self.shared.latency).inference.record(took);
+                Some(dets)
             }
             Err(e) => {
-                let was_ok = {
-                    let mut st = lock(&self.shared.detector);
-                    let was = st.ok || st.errors == 0;
-                    st.failure(&e);
-                    was
-                };
-                if was_ok {
+                let first = health.ok || health.errors == 0;
+                health.failure(&e);
+                drop(health);
+                if first {
                     log::warn!("inference failed: {e:#}");
                 }
-                return Ok(());
+                None
             }
-        };
-        lock(&self.shared.latency).inference.record(infer_time);
+        }
+    }
 
-        let min_conf = lock(&self.shared.runtime).min_confidence;
-        let kept: Vec<Detection> = dets
+    /// Feeds image and model signals to the drift monitor. True while drifting.
+    fn watch_drift(&self, image: &RgbImage, dets: &[Detection], min_conf: f32) -> bool {
+        let stats = imgstats::compute(image);
+        let (n, sum) = dets
             .iter()
             .filter(|d| d.confidence >= min_conf)
-            .cloned()
-            .collect();
-
-        // Drift signals.
-        let stats = imgstats::compute(&resized);
-        let mean_conf = (!kept.is_empty())
-            .then(|| kept.iter().map(|d| d.confidence as f64).sum::<f64>() / kept.len() as f64);
+            .fold((0u32, 0f64), |(n, s), d| (n + 1, s + d.confidence as f64));
+        let mean_conf = (n > 0).then(|| sum / n as f64);
         let (raised, drifting) = {
             let mut m = lock(&self.shared.drift);
             let raised = m.update(
@@ -306,18 +334,21 @@ impl Worker {
                     Some(stats.brightness as f64),
                     Some(stats.sharpness as f64),
                     mean_conf,
-                    Some(kept.len() as f64),
+                    Some(n as f64),
                 ],
-                now,
+                now_ms(),
             );
             (raised, *m.state() == DriftState::Drift)
         };
         if raised {
             log::warn!("drift detected on {}", self.cfg.camera_id);
         }
+        drifting
+    }
 
-        // Tracking and verdicts.
-        for ev in self.tracker.update(frame.seq, &kept, frame.ts_ms) {
+    /// Tracks parts across frames and records one verdict per part.
+    fn count_parts(&mut self, seq: u64, ts_ms: u64, dets: &[Detection], min_conf: f32) {
+        for ev in self.tracker.update(seq, dets, min_conf, ts_ms) {
             let c = match ev.verdict {
                 Verdict::Ok => &self.shared.counters.parts_ok,
                 Verdict::Nok => &self.shared.counters.parts_nok,
@@ -328,42 +359,51 @@ impl Worker {
                 log::error!("writing part event: {e:#}");
             }
         }
+    }
 
-        // Active learning.
-        if let Some((reason, top)) = self.sampler.pick(&dets, drifting) {
-            let meta = ItemMeta {
-                camera_id: self.cfg.camera_id.clone(),
-                ts_ms: frame.ts_ms,
-                seq: frame.seq,
-                reason: reason.into(),
-                top_class: top.map(|d| d.class.clone()),
-                top_confidence: top.map(|d| d.confidence),
-                model: self.shared.model.clone(),
-            };
-            match lock(&self.shared.spool).push(&self.jpeg, &meta) {
-                Ok(()) => {
-                    Counters::inc(&self.shared.counters.al_spooled);
-                    self.shared.notify_uploader(UploaderCmd::Notify);
-                }
-                Err(e) => log::error!("spooling image: {e:#}"),
+    /// Queues the frame for labeling in Roboflow if the sampler wants it.
+    fn sample_for_labeling(&mut self, seq: u64, ts_ms: u64, dets: &[Detection], drifting: bool) {
+        let Some((reason, top)) = self.sampler.pick(dets, drifting) else {
+            return;
+        };
+        let meta = ItemMeta {
+            camera_id: self.cfg.camera_id.clone(),
+            ts_ms,
+            seq,
+            reason: reason.into(),
+            top_class: top.map(|d| d.class.to_string()),
+            top_confidence: top.map(|d| d.confidence),
+            model: self.shared.model.clone(),
+        };
+        match lock(&self.shared.spool).push(&self.jpeg, &meta) {
+            Ok(()) => {
+                Counters::inc(&self.shared.counters.al_spooled);
+                self.shared.notify_uploader(UploaderCmd::Notify);
             }
+            Err(e) => log::error!("spooling image: {e:#}"),
         }
+    }
 
+    /// Makes the frame visible to the API and records throughput and latency.
+    fn publish(
+        &mut self,
+        seq: u64,
+        ts_ms: u64,
+        captured: Instant,
+        image: RgbImage,
+        detections: Vec<Detection>,
+    ) {
         *lock(&self.shared.snapshot) = Some(Snapshot {
-            seq: frame.seq,
-            ts_ms: frame.ts_ms,
-            image: Arc::new(resized),
-            detections: dets,
+            seq,
+            ts_ms,
+            image: Arc::new(image),
+            detections,
         });
         lock(&self.shared.latency)
             .end_to_end
-            .record(frame.captured.elapsed());
+            .record(captured.elapsed());
         Counters::inc(&self.shared.counters.frames_processed);
-        self.update_fps();
-        Ok(())
-    }
 
-    fn update_fps(&mut self) {
         let processed = Counters::get(&self.shared.counters.frames_processed);
         let dt = self.fps_mark.0.elapsed();
         if dt >= Duration::from_secs(2) {
@@ -372,20 +412,6 @@ impl Worker {
             self.fps_mark = (Instant::now(), processed);
         }
     }
-}
-
-/// Downscales so the longest side is at most `max_side`. Takes ownership so
-/// frames that are already small are passed through without a copy.
-fn resize_max(img: RgbImage, max_side: u32) -> RgbImage {
-    let (w, h) = img.dimensions();
-    let long = w.max(h);
-    if long <= max_side {
-        return img;
-    }
-    let scale = max_side as f32 / long as f32;
-    let nw = ((w as f32 * scale).round() as u32).max(1);
-    let nh = ((h as f32 * scale).round() as u32).max(1);
-    image::imageops::thumbnail(&img, nw, nh)
 }
 
 /// Decides which frames go to the labeling queue. Rate limited by a token
@@ -522,6 +548,7 @@ mod tests {
             captured: Instant::now(),
             ts_ms: 0,
             image: RgbImage::new(1, 1),
+            jpeg: None,
             truth: None,
         };
         assert!(!slot.put(mk(1)));
@@ -529,13 +556,5 @@ mod tests {
         assert_eq!(slot.take().unwrap().seq, 2);
         slot.close();
         assert!(slot.take().is_none());
-    }
-
-    #[test]
-    fn resize_keeps_aspect() {
-        let r = resize_max(RgbImage::new(1280, 720), 640);
-        assert_eq!(r.dimensions(), (640, 360));
-        let r = resize_max(RgbImage::new(320, 240), 640);
-        assert_eq!(r.dimensions(), (320, 240));
     }
 }

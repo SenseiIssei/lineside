@@ -33,7 +33,7 @@ pub fn overlay(
             continue;
         } else if d.confidence < unsure_high {
             UNSURE
-        } else if cfg.defect_classes.contains(&d.class) {
+        } else if cfg.is_defect(&d.class) {
             NOK
         } else {
             OK

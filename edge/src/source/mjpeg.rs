@@ -9,6 +9,7 @@
 //! of trusting multipart headers, which vary a lot between vendors.
 
 use super::{Pacer, Source};
+use crate::codec;
 use crate::frame::{now_ms, Frame};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -132,14 +133,15 @@ impl Source for Mjpeg {
             if let Some(jpeg) = latest {
                 if self.pacer.admit() {
                     let captured = Instant::now();
-                    match image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) {
-                        Ok(img) => {
+                    match codec::decode(&jpeg) {
+                        Ok(image) => {
                             self.seq += 1;
                             return Ok(Some(Frame {
                                 seq: self.seq,
                                 captured,
                                 ts_ms: now_ms(),
-                                image: img.to_rgb8(),
+                                image,
+                                jpeg: Some(jpeg),
                                 truth: None,
                             }));
                         }

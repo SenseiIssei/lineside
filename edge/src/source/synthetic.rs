@@ -3,7 +3,7 @@
 //! classic cause of model drift on a real line.
 
 use super::{Pacer, Source};
-use crate::frame::{now_ms, BBox, Detection, Frame};
+use crate::frame::{now_ms, BBox, Class, Detection, Frame};
 use crate::rng::XorShift;
 use anyhow::Result;
 use image::{Rgb, RgbImage};
@@ -33,6 +33,8 @@ pub struct Synthetic {
     started: Instant,
     belt_offset: f32,
     next_spawn_in: f32,
+    part_ok: Class,
+    part_defect: Class,
 }
 
 impl Synthetic {
@@ -48,6 +50,8 @@ impl Synthetic {
             started: Instant::now(),
             belt_offset: 0.0,
             next_spawn_in: 0.0,
+            part_ok: "part_ok".into(),
+            part_defect: "part_defect".into(),
         }
     }
 
@@ -85,7 +89,11 @@ impl Synthetic {
             .parts
             .iter()
             .map(|p| Detection {
-                class: if p.defect { "part_defect" } else { "part_ok" }.into(),
+                class: if p.defect {
+                    self.part_defect.clone()
+                } else {
+                    self.part_ok.clone()
+                },
                 confidence: 1.0,
                 bbox: clip(BBox {
                     cx: p.x / W as f32,
@@ -103,6 +111,7 @@ impl Synthetic {
             captured: Instant::now(),
             ts_ms: now_ms(),
             image: img,
+            jpeg: None,
             truth: Some(truth),
         }
     }

@@ -1,6 +1,7 @@
 //! Replays images from a folder, e.g. a recording from a customer site.
 
 use super::{Pacer, Source};
+use crate::codec;
 use crate::frame::{now_ms, Frame};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -56,15 +57,23 @@ impl Source for Folder {
         self.pacer.wait();
         let path = &self.files[self.pos];
         self.pos += 1;
-        let img = image::open(path)
-            .with_context(|| format!("decoding {}", path.display()))?
-            .to_rgb8();
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
+        let img = if is_jpeg {
+            codec::decode(&bytes)
+        } else {
+            image::load_from_memory(&bytes)
+                .map(|i| i.into_rgb8())
+                .map_err(Into::into)
+        }
+        .with_context(|| format!("decoding {}", path.display()))?;
         self.seq += 1;
         Ok(Some(Frame {
             seq: self.seq,
             captured: Instant::now(),
             ts_ms: now_ms(),
             image: img,
+            jpeg: is_jpeg.then_some(bytes),
             truth: None,
         }))
     }

@@ -2,15 +2,16 @@
 //!
 //! Matching is greedy by IoU: all track/detection pairs above the threshold,
 //! best first. Optimal assignment (Hungarian) only differs when parts overlap
-//! heavily, which singulated parts on a belt do not; greedy is O(n·m log) with
-//! no allocations beyond one small pair list, and easy to reason about on site.
+//! heavily, which singulated parts on a belt do not; greedy is O(n·m log), and
+//! easy to reason about on site. Its scratch lists live in the tracker, so a
+//! frame allocates nothing until a new part shows up.
 //!
 //! A part gets a verdict once, when its center crosses the counting line. The
 //! verdict is a confidence weighted vote over every frame the part was seen
 //! in, so one bad frame cannot flip it.
 
 use crate::config::{Axis, InspectionConfig};
-use crate::frame::{BBox, Detection};
+use crate::frame::{BBox, Class, Detection};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -26,7 +27,7 @@ pub struct PartEvent {
     pub ts_ms: u64,
     pub verdict: Verdict,
     /// Class with the highest vote.
-    pub class: String,
+    pub class: Class,
     /// Share of the vote for the winning side.
     pub vote_share: f32,
     pub mean_confidence: f32,
@@ -40,7 +41,7 @@ struct Track {
     hits: u32,
     counted: bool,
     /// (class, confidence sum, count). A part rarely gets more than 2 classes.
-    votes: Vec<(String, f32, u32)>,
+    votes: Vec<(Class, f32, u32)>,
 }
 
 impl Track {
@@ -60,6 +61,8 @@ pub struct Tracker {
     tracks: Vec<Track>,
     next_id: u64,
     pairs: Vec<(f32, usize, usize)>,
+    track_used: Vec<bool>,
+    det_used: Vec<bool>,
 }
 
 impl Tracker {
@@ -69,6 +72,8 @@ impl Tracker {
             tracks: Vec::new(),
             next_id: 1,
             pairs: Vec::new(),
+            track_used: Vec::new(),
+            det_used: Vec::new(),
         }
     }
 
@@ -83,13 +88,31 @@ impl Tracker {
         }
     }
 
-    /// Feeds the detections of frame `seq`. Returns the parts that crossed the
-    /// line in this frame.
-    pub fn update(&mut self, seq: u64, dets: &[Detection], ts_ms: u64) -> Vec<PartEvent> {
+    /// Feeds the detections of frame `seq`. Detections below `min_conf` are
+    /// ignored. Returns the parts that crossed the line in this frame (an
+    /// empty `Vec` does not allocate).
+    pub fn update(
+        &mut self,
+        seq: u64,
+        dets: &[Detection],
+        min_conf: f32,
+        ts_ms: u64,
+    ) -> Vec<PartEvent> {
+        // Low-confidence detections count as already used: they neither match
+        // a track nor start one.
+        self.det_used.clear();
+        self.det_used
+            .extend(dets.iter().map(|d| d.confidence < min_conf));
+        self.track_used.clear();
+        self.track_used.resize(self.tracks.len(), false);
+
         // 1. Candidate pairs above the IoU threshold, best first.
         self.pairs.clear();
         for (ti, t) in self.tracks.iter().enumerate() {
             for (di, d) in dets.iter().enumerate() {
+                if self.det_used[di] {
+                    continue;
+                }
                 let iou = t.bbox.iou(&d.bbox);
                 if iou >= self.cfg.iou_match {
                     self.pairs.push((iou, ti, di));
@@ -99,17 +122,15 @@ impl Tracker {
         self.pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
 
         // 2. Greedy assignment.
-        let mut track_used = vec![false; self.tracks.len()];
-        let mut det_used = vec![false; dets.len()];
         let mut events = Vec::new();
         let line = self.cfg.line_position;
         for k in 0..self.pairs.len() {
             let (_, ti, di) = self.pairs[k];
-            if track_used[ti] || det_used[di] {
+            if self.track_used[ti] || self.det_used[di] {
                 continue;
             }
-            track_used[ti] = true;
-            det_used[di] = true;
+            self.track_used[ti] = true;
+            self.det_used[di] = true;
             let before = self.pos(&self.tracks[ti].bbox);
             let after = self.pos(&dets[di].bbox);
             let t = &mut self.tracks[ti];
@@ -127,7 +148,7 @@ impl Tracker {
         //    already past the line is tracked but never counted: we did not
         //    see it arrive, so we cannot be sure it was not counted before.
         for (di, d) in dets.iter().enumerate() {
-            if det_used[di] {
+            if self.det_used[di] {
                 continue;
             }
             let mut t = Track {
@@ -155,7 +176,7 @@ impl Tracker {
         let defect: f32 = t
             .votes
             .iter()
-            .filter(|v| cfg.defect_classes.contains(&v.0))
+            .filter(|v| cfg.is_defect(&v.0))
             .map(|v| v.1)
             .sum();
         let share = if total > 0.0 { defect / total } else { 0.0 };
@@ -169,7 +190,7 @@ impl Tracker {
             .iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|v| v.0.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| "".into());
         let n: u32 = t.votes.iter().map(|v| v.2).sum();
         PartEvent {
             part_id: t.id,
@@ -219,7 +240,7 @@ mod tests {
         for i in 0..27u64 {
             let (class, conf) = class_at(i);
             let d = det(class, conf, 0.1 + 0.03 * i as f32, cy);
-            events.extend(t.update(start_seq + i, &[d], 0));
+            events.extend(t.update(start_seq + i, &[d], 0.0, 0));
         }
         events
     }
@@ -246,7 +267,7 @@ mod tests {
         });
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].verdict, Verdict::Nok);
-        assert_eq!(ev[0].class, "part_defect");
+        assert_eq!(&*ev[0].class, "part_defect");
     }
 
     #[test]
@@ -269,7 +290,7 @@ mod tests {
         for i in 0..27u64 {
             let x = 0.1 + 0.03 * i as f32;
             let dets = [det("part_ok", 0.9, x, 0.3), det("part_defect", 0.9, x, 0.7)];
-            events.extend(t.update(i, &dets, 0));
+            events.extend(t.update(i, &dets, 0.0, 0));
         }
         assert_eq!(events.len(), 2);
         let noks = events.iter().filter(|e| e.verdict == Verdict::Nok).count();
@@ -281,7 +302,12 @@ mod tests {
         let mut t = tracker();
         let mut events = Vec::new();
         for i in 0..10u64 {
-            events.extend(t.update(i, &[det("part_ok", 0.9, 0.6 + 0.03 * i as f32, 0.5)], 0));
+            events.extend(t.update(
+                i,
+                &[det("part_ok", 0.9, 0.6 + 0.03 * i as f32, 0.5)],
+                0.0,
+                0,
+            ));
         }
         assert!(events.is_empty());
     }
@@ -298,17 +324,30 @@ mod tests {
             } else {
                 vec![det("part_ok", 0.9, x, 0.5)]
             };
-            events.extend(t.update(i, &dets, 0));
+            events.extend(t.update(i, &dets, 0.0, 0));
         }
         assert_eq!(events.len(), 1, "counted exactly once across the gap");
     }
 
     #[test]
+    fn detections_below_min_confidence_are_ignored() {
+        let mut t = tracker();
+        let mut events = Vec::new();
+        for i in 0..27u64 {
+            let x = 0.1 + 0.03 * i as f32;
+            let dets = [det("part_ok", 0.9, x, 0.3), det("part_defect", 0.2, x, 0.7)];
+            events.extend(t.update(i, &dets, 0.4, 0));
+        }
+        assert_eq!(events.len(), 1, "the weak detection never becomes a part");
+        assert_eq!(events[0].verdict, Verdict::Ok);
+    }
+
+    #[test]
     fn stale_tracks_are_dropped() {
         let mut t = tracker();
-        t.update(0, &[det("part_ok", 0.9, 0.2, 0.5)], 0);
+        t.update(0, &[det("part_ok", 0.9, 0.2, 0.5)], 0.0, 0);
         assert_eq!(t.active_tracks(), 1);
-        t.update(100, &[], 0);
+        t.update(100, &[], 0.0, 0);
         assert_eq!(t.active_tracks(), 0);
     }
 }

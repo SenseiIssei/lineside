@@ -6,7 +6,7 @@
 //! learning paths observable in the demo.
 
 use super::{DetectInput, Detector};
-use crate::frame::{BBox, Detection};
+use crate::frame::{BBox, Class, Detection};
 use crate::imgstats;
 use crate::rng::XorShift;
 use anyhow::Result;
@@ -15,6 +15,7 @@ use std::time::Duration;
 pub struct Mock {
     latency: Duration,
     rng: XorShift,
+    part_ok: Class,
 }
 
 impl Mock {
@@ -22,6 +23,7 @@ impl Mock {
         Self {
             latency: Duration::from_millis(latency_ms),
             rng: XorShift::new(seed),
+            part_ok: "part_ok".into(),
         }
     }
 }
@@ -41,9 +43,9 @@ impl Detector for Mock {
             let noise = self.rng.next_f32() - 0.5;
             let mut conf = (0.55 + 0.4 * light + 0.12 * noise).clamp(0.05, 0.99);
             let mut class = t.class.clone();
-            if light < 0.6 && class == "part_defect" && self.rng.next_f32() < 0.5 {
+            if light < 0.6 && &*class == "part_defect" && self.rng.next_f32() < 0.5 {
                 // The defect mark disappears in the dark: the model sees a good part.
-                class = "part_ok".into();
+                class = self.part_ok.clone();
                 conf *= 0.8;
             }
             let j = |r: &mut XorShift| (r.next_f32() - 0.5) * 0.01;

@@ -7,10 +7,12 @@
 //! header, never in the URL, so it does not end up in proxy or server logs.
 
 use super::{DetectInput, Detector};
-use crate::frame::{BBox, Detection};
+use crate::frame::{BBox, Classes, Detection};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use serde::Deserialize;
+use std::borrow::Cow;
+use std::io::Read;
 use std::time::Duration;
 
 pub struct Roboflow {
@@ -19,6 +21,8 @@ pub struct Roboflow {
     auth: Option<String>,
     model_id: String,
     body: String,
+    response: String,
+    classes: Classes,
 }
 
 impl Roboflow {
@@ -46,6 +50,8 @@ impl Roboflow {
             auth: key.map(|k| format!("Bearer {k}")),
             model_id: model_id.to_string(),
             body: String::with_capacity(128 * 1024),
+            response: String::with_capacity(4 * 1024),
+            classes: Classes::default(),
         })
     }
 }
@@ -68,15 +74,17 @@ impl Detector for Roboflow {
             .send(self.body.as_str())
             .context("inference request failed")?;
         let status = resp.status();
-        let text = resp
-            .body_mut()
-            .read_to_string()
+        self.response.clear();
+        resp.body_mut()
+            .as_reader()
+            .take(1 << 20)
+            .read_to_string(&mut self.response)
             .context("reading inference response")?;
         if !status.is_success() {
-            let snippet: String = text.chars().take(200).collect();
+            let snippet: String = self.response.chars().take(200).collect();
             return Err(anyhow!("inference server answered {status}: {snippet}"));
         }
-        parse_response(&text)
+        parse_response(&self.response, &mut self.classes)
     }
 
     fn describe(&self) -> String {
@@ -85,10 +93,10 @@ impl Detector for Roboflow {
 }
 
 #[derive(Deserialize)]
-struct Response {
+struct Response<'a> {
     image: ImageSize,
-    #[serde(default)]
-    predictions: Vec<Prediction>,
+    #[serde(default, borrow)]
+    predictions: Vec<Prediction<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -98,18 +106,21 @@ struct ImageSize {
 }
 
 #[derive(Deserialize)]
-struct Prediction {
+struct Prediction<'a> {
     x: f32,
     y: f32,
     width: f32,
     height: f32,
     confidence: f32,
-    class: String,
+    /// Borrowed from the response text unless it contains escapes.
+    #[serde(borrow)]
+    class: Cow<'a, str>,
 }
 
 /// Converts a Roboflow detection response (pixel coordinates, box centers) to
-/// normalized detections.
-pub fn parse_response(text: &str) -> Result<Vec<Detection>> {
+/// normalized detections. Class names come from `classes`, so after the first
+/// frame parsing allocates nothing per detection.
+pub fn parse_response(text: &str, classes: &mut Classes) -> Result<Vec<Detection>> {
     let r: Response = serde_json::from_str(text).context("unexpected inference response")?;
     if r.image.width <= 0.0 || r.image.height <= 0.0 {
         bail!("inference response has no image size");
@@ -117,7 +128,7 @@ pub fn parse_response(text: &str) -> Result<Vec<Detection>> {
     Ok(r.predictions
         .into_iter()
         .map(|p| Detection {
-            class: p.class,
+            class: classes.get(&p.class),
             confidence: p.confidence,
             bbox: BBox {
                 cx: p.x / r.image.width,
@@ -143,9 +154,9 @@ mod tests {
                  "class": "part_ok", "class_id": 0, "detection_id": "a1"}
             ]
         }"#;
-        let d = parse_response(json).unwrap();
+        let d = parse_response(json, &mut Classes::default()).unwrap();
         assert_eq!(d.len(), 1);
-        assert_eq!(d[0].class, "part_ok");
+        assert_eq!(&*d[0].class, "part_ok");
         assert!((d[0].bbox.cx - 0.5).abs() < 1e-6);
         assert!((d[0].bbox.w - 0.1).abs() < 1e-6);
         assert!((d[0].bbox.h - 0.2).abs() < 1e-6);
@@ -153,12 +164,16 @@ mod tests {
 
     #[test]
     fn empty_predictions_are_fine() {
-        let d = parse_response(r#"{"image":{"width":10,"height":10},"predictions":[]}"#).unwrap();
+        let d = parse_response(
+            r#"{"image":{"width":10,"height":10},"predictions":[]}"#,
+            &mut Classes::default(),
+        )
+        .unwrap();
         assert!(d.is_empty());
     }
 
     #[test]
     fn rejects_garbage() {
-        assert!(parse_response("<html>502</html>").is_err());
+        assert!(parse_response("<html>502</html>", &mut Classes::default()).is_err());
     }
 }

@@ -13,7 +13,7 @@ rejects jump?" to "new model version trained".
 camera (USB / phone / IP)
   │
   ▼
-lineside-edge  (Rust, ~5 MB RAM)
+lineside-edge  (Rust, ~4 MB RAM)
   capture ─► 1-frame mailbox ─► inference ◄──► Roboflow Inference (local :9001 or serverless)
                                     │
                                     ├─► tracker ─► one OK/NOK verdict per part
@@ -104,14 +104,18 @@ not to change thresholds without the user's agreement.
 
 ## Measured
 
-Windows 11, release build, demo mode at 15 fps (synthetic rendering included):
+Windows 11, release build, synthetic camera (rendering included):
 
-| | |
-|---|---|
-| Private memory | 4.6 MB |
-| CPU (all cores) | 0.45 % |
-| Binary | 4.3 MB, no runtime |
-| Capture to verdict, p99 | 32 ms, of which 25 ms is the simulated model |
+| | demo, 15 fps, model sim 25 ms | 60 fps, instant model |
+|---|---|---|
+| Private memory | 4.3 MB | 3.5 MB |
+| CPU (all cores) | 0.18 % | 0.86 % |
+| Capture to verdict, p99 | 28.5 ms | 2.4 ms (p50 1.5 ms) |
+
+The second column is the node's own cost: everything except the model.
+Binary 4.8 MB, no runtime. Per-stage numbers for real camera frames up to
+1080p are in [ARCHITECTURE.md](docs/ARCHITECTURE.md#image-path-edgesrccodecrs)
+(`cargo run --release --example stages`).
 
 With a real model the inference call dominates; `/status` reports inference
 and end-to-end p50/p95/p99 separately so you can tell which side is slow.
@@ -119,7 +123,7 @@ and end-to-end p50/p95/p99 separately so you can tell which side is slow.
 ## Repository
 
 ```
-edge/     Rust edge node (library + binary), 46 tests incl. an end-to-end test over HTTP
+edge/     Rust edge node (library + binary), 52 tests incl. an end-to-end test over HTTP
 mcp/      Python MCP server, 19 tests, mypy --strict, ruff
 config/   example configuration
 docs/     ARCHITECTURE.md (design and trade-offs), RUNBOOK.md (operations and hand-off)

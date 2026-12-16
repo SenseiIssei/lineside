@@ -4,6 +4,7 @@
 //! and an active learning loop back into Roboflow. See `docs/ARCHITECTURE.md`.
 
 pub mod api;
+pub mod codec;
 pub mod config;
 pub mod detect;
 pub mod draw;

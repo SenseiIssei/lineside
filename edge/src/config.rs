@@ -160,6 +160,12 @@ pub struct ApiConfig {
     pub bind: String,
 }
 
+impl InspectionConfig {
+    pub fn is_defect(&self, class: &str) -> bool {
+        self.defect_classes.iter().any(|c| c == class)
+    }
+}
+
 impl Default for InspectionConfig {
     fn default() -> Self {
         Self {

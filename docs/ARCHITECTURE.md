@@ -15,7 +15,7 @@
 | Thread | Blocks on | Does |
 |---|---|---|
 | capture | camera read / pacing sleep | produces `Frame`s into a one-slot mailbox |
-| inference | the mailbox condvar | resize, JPEG, model call, drift, tracker, active learning, snapshot |
+| inference | the mailbox condvar | `prepare` (resize, JPEG) → `infer` → `watch_drift` → `count_parts` → `sample_for_labeling` → `publish` |
 | uploader | a channel with timeout = backoff | drains the spool to Roboflow |
 | api | `tiny_http` accept | serves JSON, metrics, the snapshot and the dashboard |
 
@@ -45,6 +45,36 @@ recovered, because a panic in one thread must not take the status API down.
 - **folder**: replay of recorded images.
 - **webcam**: `nokhwa` behind a cargo feature. The camera handle lives on its
   own thread because it is not `Send` on every platform.
+
+### Image path (`edge/src/codec.rs`)
+Besides the model call, JPEG and resizing are the only per-frame work that
+costs milliseconds, so this is where the time went:
+
+- **No re-encode when it is not needed.** An MJPEG camera already sends JPEG.
+  If the frame is at model size, those bytes go to the model and the
+  labeling queue as they are.
+- **SIMD resize** with `fast_image_resize` and scratch buffers that live in
+  the worker, instead of `image::imageops::thumbnail`.
+- **SIMD encode** with `jpeg-encoder` when a resize did happen.
+- **No pixel copies:** decode takes the buffer (`into_rgb8`), resize takes
+  ownership and passes a frame that is already small through.
+
+`cargo run --release --example stages` times each stage against the first
+version. Medians from the run before the commit:
+
+| camera frame | before | now |
+|---|---|---|
+| 640 x 480 | 6.7 ms | 0.8 ms (bytes forwarded) |
+| 1280 x 720 | 11.4 ms | 4.6 ms |
+| 1920 x 1080 | 17.1 ms | 8.0 ms, of which 5.2 ms decode |
+
+Decoding runs on the capture thread, in parallel with inference on the
+previous frame. A phone app set to 640 x 480 takes the fastest path.
+
+Per frame the hot path allocates only the decoded image and the detection
+list: class names are shared `Arc<str>` handed out by a small intern table,
+the Roboflow response is parsed with borrowed strings into a reused buffer,
+and the tracker keeps its scratch lists between frames.
 
 ### Detector (`edge/src/detect`)
 A trait with one method. The Roboflow implementation posts the base64 JPEG
@@ -95,10 +125,10 @@ so the agent sees "node not reachable" instead of a generic internal error.
 
 ## Trade-offs I would revisit
 
-- **HTTP to the model.** One extra JPEG encode and a localhost round trip,
-  a few ms. In exchange the node does not care which runtime or hardware
-  serves the model. For a Jetson without Docker an in-process ONNX Runtime
-  detector would remove it.
+- **HTTP to the model.** A base64 body and a localhost round trip, a few ms,
+  plus a JPEG encode when the camera frame had to be resized. In exchange
+  the node does not care which runtime or hardware serves the model. For a
+  Jetson without Docker an in-process ONNX Runtime detector would remove it.
 - **`panic = "abort"` in release.** Smaller and faster; the node is meant to
   run under a supervisor (systemd, a Windows service) that restarts it.
 - **Single camera per process.** Simple and isolates failures. Several

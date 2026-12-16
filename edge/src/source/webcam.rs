@@ -82,6 +82,7 @@ impl Source for Webcam {
             captured,
             ts_ms: now_ms(),
             image,
+            jpeg: None,
             truth: None,
         }))
     }

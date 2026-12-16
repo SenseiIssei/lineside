@@ -6,11 +6,10 @@
 //! anything but localhost.
 
 use crate::config::Config;
-use crate::draw;
 use crate::frame::now_ms;
 use crate::state::{lock, Counters, Shared, UploaderCmd};
 use crate::tracker::Verdict;
-use image::codecs::jpeg::JpegEncoder;
+use crate::{codec, draw};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::sync::Arc;
@@ -224,10 +223,7 @@ fn snapshot(shared: &Shared, ctx: &ApiContext) -> Resp {
         ctx.cfg.active_learning.uncertain_high,
     );
     let mut out = Vec::with_capacity(96 * 1024);
-    if JpegEncoder::new_with_quality(&mut out, 80)
-        .encode_image(&canvas)
-        .is_err()
-    {
+    if codec::encode(&canvas, 80, &mut out).is_err() {
         return error(500, "encoding failed");
     }
     Response::from_data(out)
