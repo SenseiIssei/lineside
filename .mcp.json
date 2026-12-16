@@ -1,8 +1,8 @@
 {
   "mcpServers": {
-    "kensa": {
-      "command": "kensa-mcp",
-      "env": { "KENSA_EDGE_URL": "http://127.0.0.1:7480" }
+    "lineside": {
+      "command": "lineside-mcp",
+      "env": { "LINESIDE_EDGE_URL": "http://127.0.0.1:7480" }
     },
     "roboflow": {
       "type": "http",

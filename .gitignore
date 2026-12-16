@@ -1,6 +1,6 @@
 /edge/target/
-/kensa-data/
-/edge/kensa-data/
+/lineside-data/
+/edge/lineside-data/
 /run/
 .venv/
 __pycache__/

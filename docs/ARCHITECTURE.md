@@ -86,7 +86,7 @@ the official Python SDK and redacts the key from every error message.
 
 ### API (`edge/src/api.rs`)
 `tiny_http`, no async runtime. Binds to localhost by default; if
-`KENSA_API_TOKEN` is set, write endpoints need a bearer token.
+`LINESIDE_API_TOKEN` is set, write endpoints need a bearer token.
 
 ### MCP server (`mcp/`)
 A thin typed client, pure analysis functions (Wilson intervals, the drift

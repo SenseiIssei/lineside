@@ -5,7 +5,7 @@ For the people who keep the station running after hand-off.
 ## Daily check
 
 Open `http://<node>:7480/` on a phone (bind the API to `0.0.0.0:7480` and set
-`KENSA_API_TOKEN` first). Green **OK** means: frames arrive, the model answers,
+`LINESIDE_API_TOKEN` first). Green **OK** means: frames arrive, the model answers,
 the input looks like the baseline.
 
 Or from a shell:
@@ -36,7 +36,7 @@ curl -s http://127.0.0.1:7480/health
 ## Changing the reject threshold
 
 ```bash
-curl -X PUT -H "Authorization: Bearer $KENSA_API_TOKEN" \
+curl -X PUT -H "Authorization: Bearer $LINESIDE_API_TOKEN" \
      -d '{"value": 0.5}' http://127.0.0.1:7480/config/min-confidence
 ```
 
@@ -47,13 +47,13 @@ Agree on it with quality first: it decides which parts get rejected.
 
 | Path | Content | Bound |
 |---|---|---|
-| `kensa-data/parts.jsonl` | one line per part verdict | rotates at 20 MB, keeps one old file |
-| `kensa-data/spool/` | images waiting for upload | `spool_max_files`, `spool_max_mb` |
+| `lineside-data/parts.jsonl` | one line per part verdict | rotates at 20 MB, keeps one old file |
+| `lineside-data/spool/` | images waiting for upload | `spool_max_files`, `spool_max_mb` |
 
 ## Monitoring
 
 `GET /metrics` serves Prometheus text: throughput, verdict counters, p99
-latencies, drift state, spool size. Alert on `kensa_drift_active == 1` for
+latencies, drift state, spool size. Alert on `lineside_drift_active == 1` for
 more than 10 minutes and on `/health` returning 503.
 
 ## Hand-off checklist

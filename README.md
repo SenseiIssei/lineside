@@ -1,10 +1,8 @@
-# kensa
+# lineside
 
 **An edge inspection node for a production line, built around Roboflow, that an AI agent can operate.**
 
-*kensa* (検査) is Japanese for inspection.
-
-A camera looks at parts on a conveyor. A Roboflow model finds them. kensa tracks
+A camera looks at parts on a conveyor. A Roboflow model finds them. lineside tracks
 every part across frames, gives it one OK/NOK verdict when it crosses a line,
 watches the input for drift, and sends the images the model is unsure about
 back to Roboflow for labeling. An MCP server exposes the station to an agent.
@@ -12,18 +10,19 @@ Next to the official Roboflow MCP server, the agent can then go from "why did
 rejects jump?" to "new model version trained".
 
 ```
- camera (USB / phone / IP)        Roboflow Inference (local :9001 or serverless)
-        │                                      ▲
-        ▼                                      │ JPEG, Bearer key
- ┌──────────────────────── kensa-edge (Rust, ~5 MB RAM) ─────────────────────┐
- │ capture ─► [1-frame mailbox] ─► inference ─► tracker ─► verdict per part  │
- │                                    │            │                         │
- │                                    ├─► drift monitor (light, focus, model)│
- │                                    └─► active learning ─► disk spool ─────┼─► Roboflow dataset
- │ HTTP API: /status /health /events /drift /metrics /snapshot.jpg  + phone dashboard │
- └──────────────────────────────────────┬────────────────────────────────────┘
-                                        │
-                           kensa-mcp (Python) ◄──► AI agent ◄──► Roboflow MCP
+camera (USB / phone / IP)
+  │
+  ▼
+lineside-edge  (Rust, ~5 MB RAM)
+  capture ─► 1-frame mailbox ─► inference ◄──► Roboflow Inference (local :9001 or serverless)
+                                    │
+                                    ├─► tracker ─► one OK/NOK verdict per part
+                                    ├─► drift monitor (light, focus, model)
+                                    └─► active learning ─► disk spool ─► Roboflow dataset
+  HTTP API: /status /health /events /drift /metrics /snapshot.jpg + phone dashboard
+  │
+  ▼
+lineside-mcp (Python) ◄──► AI agent ◄──► Roboflow MCP
 ```
 
 ## Why it exists
@@ -31,7 +30,7 @@ rejects jump?" to "new model version trained".
 The hard part of computer vision in a factory is rarely the model. It is
 everything around it, the 0-to-1 work of a first deployment:
 
-| Problem on site | What kensa does |
+| Problem on site | What lineside does |
 |---|---|
 | The network drops out | Images for labeling go to a bounded on-disk spool first, upload with backoff, survive restarts. |
 | A lamp fails or daylight comes in | Drift monitor compares brightness, sharpness, model confidence and detections per frame against a learned baseline. A median window plus hysteresis ignores a hand passing through. |
@@ -75,8 +74,8 @@ python scripts/smoke.py     # calls the tools over stdio like an agent would
    `api_url = "https://serverless.roboflow.com"`, nothing else changes.
 4. **Camera:** a USB webcam (`kind = "webcam"`, build with `--features webcam`),
    or a phone running any MJPEG camera app (`kind = "mjpeg"`, `url = "http://<phone-ip>:<port>/video"`).
-5. Run `kensa-edge --config config/kensa.example.toml`. Uncertain frames now flow
-   back to the same project, batch `kensa-active-learning`.
+5. Run `lineside-edge --config config/lineside.example.toml`. Uncertain frames now flow
+   back to the same project, batch `lineside-active-learning`.
 
 ### Connect an agent
 
@@ -85,7 +84,7 @@ python scripts/smoke.py     # calls the tools over stdio like an agent would
 ```json
 {
   "mcpServers": {
-    "kensa":    { "command": "kensa-mcp", "env": { "KENSA_EDGE_URL": "http://127.0.0.1:7480" } },
+    "lineside":    { "command": "lineside-mcp", "env": { "LINESIDE_EDGE_URL": "http://127.0.0.1:7480" } },
     "roboflow": { "type": "http", "url": "https://mcp.roboflow.com/mcp" }
   }
 }
