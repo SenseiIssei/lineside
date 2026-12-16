@@ -11,8 +11,8 @@ import httpx
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from kensa_mcp.client import EdgeClient, EdgeUnavailable
-from kensa_mcp.server import build_server
+from lineside_mcp.client import EdgeClient, EdgeUnavailable
+from lineside_mcp.server import build_server
 
 NOW = int(time.time() * 1000)
 

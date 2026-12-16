@@ -1,4 +1,4 @@
-"""Talks to kensa-mcp exactly like an agent would: starts it over stdio,
+"""Talks to lineside-mcp exactly like an agent would: starts it over stdio,
 lists the tools and calls the read-only ones against a running edge node.
 
     python scripts/smoke.py            # node on http://127.0.0.1:7480
@@ -16,7 +16,7 @@ from mcp.client.stdio import stdio_client
 
 
 async def main() -> None:
-    params = StdioServerParameters(command=sys.executable, args=["-m", "kensa_mcp.server"])
+    params = StdioServerParameters(command=sys.executable, args=["-m", "lineside_mcp.server"])
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         await session.initialize()
         tools = await session.list_tools()

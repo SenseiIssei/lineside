@@ -3,9 +3,9 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "kensa-mcp"
+name = "lineside-mcp"
 version = "0.1.0"
-description = "MCP server that lets an AI agent operate a kensa edge inspection node"
+description = "MCP server that lets an AI agent operate a lineside edge inspection node"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -18,10 +18,10 @@ dependencies = [
 dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13"]
 
 [project.scripts]
-kensa-mcp = "kensa_mcp.server:main"
+lineside-mcp = "lineside_mcp.server:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/kensa_mcp"]
+packages = ["src/lineside_mcp"]
 
 [tool.ruff]
 line-length = 100

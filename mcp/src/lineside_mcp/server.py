@@ -1,4 +1,4 @@
-"""MCP server exposing a kensa edge node to an AI agent.
+"""MCP server exposing a lineside edge node to an AI agent.
 
 Pairs with the official Roboflow MCP server: this one sees the line (verdicts,
 drift, the labeling queue), Roboflow's sees the data and models (labeling,
@@ -49,7 +49,7 @@ explicit agreement: these change which parts get rejected."""
 
 
 def build_server(client: EdgeClient) -> MCPServer:
-    mcp = MCPServer("kensa", instructions=INSTRUCTIONS)
+    mcp = MCPServer("lineside", instructions=INSTRUCTIONS)
 
     @mcp.tool(annotations=READ)
     def line_status() -> dict[str, Any]:
@@ -150,7 +150,7 @@ Investigate the inspection line and report back in plain language.
 4. Call labeling_queue. If images are queued but not uploaded, say why (network,
    missing project) and offer flush_labeling_queue.
 5. If the Roboflow MCP server is connected: look at the images of the batch
-   "kensa-active-learning" in the project, and propose labeling them and training
+   "lineside-active-learning" in the project, and propose labeling them and training
    a new version. Do not start a training run without the user's agreement.
 6. Finish with: what happened, the evidence, what you recommend, and what needs a
    person on site (lamps, lens, mount).
@@ -164,8 +164,8 @@ def main() -> None:
     # one line per HTTP request would drown everything else.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     client = EdgeClient(
-        base_url=os.environ.get("KENSA_EDGE_URL", "http://127.0.0.1:7480"),
-        token=os.environ.get("KENSA_API_TOKEN") or None,
+        base_url=os.environ.get("LINESIDE_EDGE_URL", "http://127.0.0.1:7480"),
+        token=os.environ.get("LINESIDE_API_TOKEN") or None,
     )
     try:
         build_server(client).run("stdio")

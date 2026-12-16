@@ -1,4 +1,4 @@
-"""Thin typed client for the kensa-edge HTTP API."""
+"""Thin typed client for the lineside-edge HTTP API."""
 
 from __future__ import annotations
 

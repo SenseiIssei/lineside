@@ -1,4 +1,4 @@
-from kensa_mcp import analysis
+from lineside_mcp import analysis
 
 
 def ev(ts_ms: int, verdict: str) -> dict[str, object]:
