@@ -1,0 +1,54 @@
+# lineside-edge configuration for a real line.
+# The Roboflow API key is read from the ROBOFLOW_API_KEY environment variable.
+
+camera_id = "line-1"
+data_dir = "lineside-data"
+
+# Phone or IP camera streaming MJPEG over HTTP.
+# For a USB webcam use: kind = "webcam", index = 0 (build with --features webcam).
+[source]
+kind = "mjpeg"
+url = "http://192.168.2.50:8081/video"
+max_fps = 10
+
+# Local Roboflow Inference server (docker run -p 9001:9001 roboflow/roboflow-inference-server-cpu).
+# For the cloud use api_url = "https://serverless.roboflow.com".
+[detector]
+kind = "roboflow"
+api_url = "http://localhost:9001"
+model_id = "lineside-parts/1"
+confidence = 0.2
+timeout_ms = 3000
+
+[inspection]
+defect_classes = ["part_defect"]
+min_confidence = 0.4
+max_side = 640
+jpeg_quality = 80
+count_axis = "x"
+line_position = 0.5
+iou_match = 0.2
+max_age_frames = 8
+min_hits = 2
+defect_vote_share = 0.4
+
+[drift]
+baseline_frames = 150
+window_frames = 45
+z_threshold = 3.0
+alert_after_frames = 20
+
+[active_learning]
+enabled = true
+project = "lineside-parts"
+batch = "lineside-active-learning"
+uncertain_low = 0.25
+uncertain_high = 0.6
+max_per_minute = 6
+drift_sample_every_s = 10.0
+# bootstrap_every_s = 2.0   # day one: collect the first dataset
+spool_max_files = 500
+spool_max_mb = 200
+
+[api]
+bind = "127.0.0.1:7480"

@@ -1,0 +1,541 @@
+//! Wires the node together and runs the per-frame loop.
+//!
+//! Threads:
+//! - capture: blocks on the source, puts frames into a one-slot mailbox.
+//! - inference: takes the newest frame, runs model, drift, tracking and
+//!   active learning.
+//! - uploader: drains the spool to Roboflow.
+//! - api: serves HTTP.
+//!
+//! The mailbox holds one frame. If inference is slower than the camera, older
+//! frames are replaced, not queued: on a line, a verdict for the part in front
+//! of the camera now beats a backlog that grows without bound.
+
+use crate::config::{ActiveLearningConfig, Config};
+use crate::detect::{self, DetectInput, Detector};
+use crate::drift::{DriftMonitor, DriftState};
+use crate::events::EventLog;
+use crate::frame::{now_ms, Detection, Frame};
+use crate::source::{self, Source};
+use crate::spool::{ItemMeta, Spool};
+use crate::state::{lock, Counters, Shared, Snapshot, UploaderCmd};
+use crate::tracker::{Tracker, Verdict};
+use crate::{api, imgstats, uploader};
+use anyhow::{Context, Result};
+use image::codecs::jpeg::JpegEncoder;
+use image::RgbImage;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// One-slot mailbox between capture and inference.
+pub struct Slot {
+    inner: Mutex<(Option<Frame>, bool)>,
+    cv: Condvar,
+}
+
+impl Slot {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new((None, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Returns true if an unprocessed frame was replaced.
+    pub fn put(&self, f: Frame) -> bool {
+        let mut g = lock(&self.inner);
+        let replaced = g.0.replace(f).is_some();
+        self.cv.notify_one();
+        replaced
+    }
+
+    /// Blocks until a frame arrives. `None` once closed.
+    pub fn take(&self) -> Option<Frame> {
+        let mut g = lock(&self.inner);
+        loop {
+            if let Some(f) = g.0.take() {
+                return Some(f);
+            }
+            if g.1 {
+                return None;
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn close(&self) {
+        lock(&self.inner).1 = true;
+        self.cv.notify_all();
+    }
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Node {
+    pub shared: Arc<Shared>,
+    pub api_addr: std::net::SocketAddr,
+    slot: Arc<Slot>,
+    server: Arc<tiny_http::Server>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl Node {
+    pub fn start(cfg: Config) -> Result<Node> {
+        cfg.validate()?;
+        let source = source::build(&cfg.source)?;
+        let detector = detect::build(&cfg.detector)?;
+        log::info!("source: {}", source.describe());
+        log::info!("model: {}", detector.describe());
+
+        let al = &cfg.active_learning;
+        let spool = Spool::open(
+            &cfg.data_dir.join("spool"),
+            al.spool_max_files,
+            al.spool_max_mb << 20,
+        )?;
+        let events = EventLog::open(&cfg.data_dir, 2000, 20 << 20)?;
+        let shared = Arc::new(Shared::new(
+            cfg.camera_id.clone(),
+            detector.describe(),
+            source.describe(),
+            cfg.inspection.min_confidence,
+            DriftMonitor::new(cfg.drift.clone()),
+            events,
+            spool,
+        ));
+
+        let server = Arc::new(
+            tiny_http::Server::http(&cfg.api.bind)
+                .map_err(|e| anyhow::anyhow!("binding API to {}: {e}", cfg.api.bind))?,
+        );
+        let api_addr = server
+            .server_addr()
+            .to_ip()
+            .context("API must listen on TCP")?;
+        log::info!("API on http://{api_addr}");
+
+        let slot = Arc::new(Slot::new());
+        let mut handles = Vec::new();
+
+        let (tx, rx) = channel();
+        *lock(&shared.uploader_tx) = Some(tx);
+        {
+            let sh = shared.clone();
+            let ucfg = uploader::UploaderConfig {
+                api: al.upload_api.clone(),
+                project: al.project.clone(),
+                batch: al.batch.clone(),
+            };
+            handles.push(spawn("uploader", move || uploader::run(sh, rx, ucfg))?);
+        }
+        if !lock(&shared.spool).is_empty() {
+            shared.notify_uploader(UploaderCmd::Notify);
+        }
+
+        {
+            let (sh, sl) = (shared.clone(), slot.clone());
+            handles.push(spawn("capture", move || capture_loop(source, sh, sl))?);
+        }
+        {
+            let (sh, sl) = (shared.clone(), slot.clone());
+            let worker = Worker::new(cfg.clone(), detector, sh);
+            handles.push(spawn("inference", move || worker.run(&sl))?);
+        }
+        {
+            let (sh, srv) = (shared.clone(), server.clone());
+            let ctx = api::ApiContext::new(cfg.clone());
+            handles.push(spawn("api", move || api::serve(srv, sh, ctx))?);
+        }
+
+        Ok(Node {
+            shared,
+            api_addr,
+            slot,
+            server,
+            handles,
+        })
+    }
+
+    /// Stops all threads and waits for them. The capture thread may sit in a
+    /// blocking camera read for up to its read timeout.
+    pub fn stop(self) {
+        self.shared.shutdown.store(true, Ordering::Relaxed);
+        self.slot.close();
+        self.server.unblock();
+        *lock(&self.shared.uploader_tx) = None; // disconnects the uploader channel
+        for h in self.handles {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>> {
+    Ok(std::thread::Builder::new().name(name.into()).spawn(f)?)
+}
+
+fn capture_loop(mut source: Box<dyn Source>, shared: Arc<Shared>, slot: Arc<Slot>) {
+    while !shared.is_shutdown() {
+        match source.next_frame() {
+            Ok(Some(f)) => {
+                Counters::inc(&shared.counters.frames_captured);
+                lock(&shared.source).success(f.ts_ms);
+                if slot.put(f) {
+                    Counters::inc(&shared.counters.frames_dropped);
+                }
+            }
+            Ok(None) => {
+                log::info!("source finished");
+                break;
+            }
+            Err(e) => {
+                let was_ok = {
+                    let mut st = lock(&shared.source);
+                    let was = st.ok || st.errors == 0;
+                    st.failure(&e);
+                    was
+                };
+                if was_ok {
+                    log::warn!("source error: {e:#}");
+                }
+                // Sources back off on their own; this guards against one that does not.
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    slot.close();
+}
+
+struct Worker {
+    cfg: Config,
+    detector: Box<dyn Detector>,
+    shared: Arc<Shared>,
+    tracker: Tracker,
+    sampler: Sampler,
+    jpeg: Vec<u8>,
+    fps_mark: (Instant, u64),
+}
+
+impl Worker {
+    fn new(cfg: Config, detector: Box<dyn Detector>, shared: Arc<Shared>) -> Self {
+        Self {
+            tracker: Tracker::new(cfg.inspection.clone()),
+            sampler: Sampler::new(cfg.active_learning.clone()),
+            jpeg: Vec::with_capacity(128 * 1024),
+            fps_mark: (Instant::now(), 0),
+            cfg,
+            detector,
+            shared,
+        }
+    }
+
+    fn run(mut self, slot: &Slot) {
+        while let Some(frame) = slot.take() {
+            if self.shared.is_shutdown() {
+                break;
+            }
+            if let Err(e) = self.process(frame) {
+                log::error!("frame processing failed: {e:#}");
+            }
+        }
+    }
+
+    fn process(&mut self, frame: Frame) -> Result<()> {
+        let insp = &self.cfg.inspection;
+        let resized = resize_max(frame.image, insp.max_side);
+        self.jpeg.clear();
+        JpegEncoder::new_with_quality(&mut self.jpeg, insp.jpeg_quality).encode_image(&resized)?;
+
+        let t0 = Instant::now();
+        let result = self.detector.detect(&DetectInput {
+            jpeg: &self.jpeg,
+            image: &resized,
+            truth: frame.truth.as_deref(),
+        });
+        let infer_time = t0.elapsed();
+        let now = now_ms();
+        let dets = match result {
+            Ok(d) => {
+                let recovered = {
+                    let mut st = lock(&self.shared.detector);
+                    let recovered = !st.ok && st.errors > 0;
+                    st.success(now);
+                    recovered
+                };
+                if recovered {
+                    log::info!("model reachable again");
+                }
+                d
+            }
+            Err(e) => {
+                let was_ok = {
+                    let mut st = lock(&self.shared.detector);
+                    let was = st.ok || st.errors == 0;
+                    st.failure(&e);
+                    was
+                };
+                if was_ok {
+                    log::warn!("inference failed: {e:#}");
+                }
+                return Ok(());
+            }
+        };
+        lock(&self.shared.latency).inference.record(infer_time);
+
+        let min_conf = lock(&self.shared.runtime).min_confidence;
+        let kept: Vec<Detection> = dets
+            .iter()
+            .filter(|d| d.confidence >= min_conf)
+            .cloned()
+            .collect();
+
+        // Drift signals.
+        let stats = imgstats::compute(&resized);
+        let mean_conf = (!kept.is_empty())
+            .then(|| kept.iter().map(|d| d.confidence as f64).sum::<f64>() / kept.len() as f64);
+        let (raised, drifting) = {
+            let mut m = lock(&self.shared.drift);
+            let raised = m.update(
+                [
+                    Some(stats.brightness as f64),
+                    Some(stats.sharpness as f64),
+                    mean_conf,
+                    Some(kept.len() as f64),
+                ],
+                now,
+            );
+            (raised, *m.state() == DriftState::Drift)
+        };
+        if raised {
+            log::warn!("drift detected on {}", self.cfg.camera_id);
+        }
+
+        // Tracking and verdicts.
+        for ev in self.tracker.update(frame.seq, &kept, frame.ts_ms) {
+            let c = match ev.verdict {
+                Verdict::Ok => &self.shared.counters.parts_ok,
+                Verdict::Nok => &self.shared.counters.parts_nok,
+            };
+            Counters::inc(c);
+            log::debug!("part {} {:?} ({})", ev.part_id, ev.verdict, ev.class);
+            if let Err(e) = lock(&self.shared.events).push(ev) {
+                log::error!("writing part event: {e:#}");
+            }
+        }
+
+        // Active learning.
+        if let Some((reason, top)) = self.sampler.pick(&dets, drifting) {
+            let meta = ItemMeta {
+                camera_id: self.cfg.camera_id.clone(),
+                ts_ms: frame.ts_ms,
+                seq: frame.seq,
+                reason: reason.into(),
+                top_class: top.map(|d| d.class.clone()),
+                top_confidence: top.map(|d| d.confidence),
+                model: self.shared.model.clone(),
+            };
+            match lock(&self.shared.spool).push(&self.jpeg, &meta) {
+                Ok(()) => {
+                    Counters::inc(&self.shared.counters.al_spooled);
+                    self.shared.notify_uploader(UploaderCmd::Notify);
+                }
+                Err(e) => log::error!("spooling image: {e:#}"),
+            }
+        }
+
+        *lock(&self.shared.snapshot) = Some(Snapshot {
+            seq: frame.seq,
+            ts_ms: frame.ts_ms,
+            image: Arc::new(resized),
+            detections: dets,
+        });
+        lock(&self.shared.latency)
+            .end_to_end
+            .record(frame.captured.elapsed());
+        Counters::inc(&self.shared.counters.frames_processed);
+        self.update_fps();
+        Ok(())
+    }
+
+    fn update_fps(&mut self) {
+        let processed = Counters::get(&self.shared.counters.frames_processed);
+        let dt = self.fps_mark.0.elapsed();
+        if dt >= Duration::from_secs(2) {
+            let fps = (processed - self.fps_mark.1) as f32 / dt.as_secs_f32();
+            self.shared.fps_bits.store(fps.to_bits(), Ordering::Relaxed);
+            self.fps_mark = (Instant::now(), processed);
+        }
+    }
+}
+
+/// Downscales so the longest side is at most `max_side`. Takes ownership so
+/// frames that are already small are passed through without a copy.
+fn resize_max(img: RgbImage, max_side: u32) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let long = w.max(h);
+    if long <= max_side {
+        return img;
+    }
+    let scale = max_side as f32 / long as f32;
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    image::imageops::thumbnail(&img, nw, nh)
+}
+
+/// Decides which frames go to the labeling queue. Rate limited by a token
+/// bucket, so a bad hour does not flood the spool or the labelers.
+struct Sampler {
+    cfg: ActiveLearningConfig,
+    tokens: f32,
+    refilled: Instant,
+    last_drift: Option<Instant>,
+    last_bootstrap: Option<Instant>,
+}
+
+impl Sampler {
+    fn new(cfg: ActiveLearningConfig) -> Self {
+        Self {
+            tokens: cfg.max_per_minute as f32,
+            refilled: Instant::now(),
+            last_drift: None,
+            last_bootstrap: None,
+            cfg,
+        }
+    }
+
+    fn take_token(&mut self) -> bool {
+        let rate = self.cfg.max_per_minute as f32 / 60.0;
+        self.tokens = (self.tokens + self.refilled.elapsed().as_secs_f32() * rate)
+            .min(self.cfg.max_per_minute as f32);
+        self.refilled = Instant::now();
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn due(last: Option<Instant>, every_s: f32) -> bool {
+        last.map(|t| t.elapsed().as_secs_f32() >= every_s)
+            .unwrap_or(true)
+    }
+
+    fn pick<'a>(
+        &mut self,
+        dets: &'a [Detection],
+        drifting: bool,
+    ) -> Option<(&'static str, Option<&'a Detection>)> {
+        if !self.cfg.enabled {
+            return None;
+        }
+        let top = dets
+            .iter()
+            .max_by(|a, b| a.confidence.total_cmp(&b.confidence));
+        if let Some(every) = self.cfg.bootstrap_every_s {
+            if Self::due(self.last_bootstrap, every) {
+                self.last_bootstrap = Some(Instant::now());
+                return Some(("bootstrap", top));
+            }
+        }
+        let (lo, hi) = (self.cfg.uncertain_low, self.cfg.uncertain_high);
+        let unsure = dets
+            .iter()
+            .filter(|d| d.confidence >= lo && d.confidence < hi)
+            .min_by(|a, b| {
+                (a.confidence - 0.5)
+                    .abs()
+                    .total_cmp(&(b.confidence - 0.5).abs())
+            });
+        if let Some(d) = unsure {
+            if self.take_token() {
+                return Some(("uncertain", Some(d)));
+            }
+            return None;
+        }
+        if drifting
+            && Self::due(self.last_drift, self.cfg.drift_sample_every_s)
+            && self.take_token()
+        {
+            self.last_drift = Some(Instant::now());
+            return Some(("drift", top));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::BBox;
+
+    fn d(conf: f32) -> Detection {
+        Detection {
+            class: "part_ok".into(),
+            confidence: conf,
+            bbox: BBox {
+                cx: 0.5,
+                cy: 0.5,
+                w: 0.1,
+                h: 0.1,
+            },
+        }
+    }
+
+    #[test]
+    fn sampler_rate_limits_uncertain_frames() {
+        let mut s = Sampler::new(ActiveLearningConfig {
+            max_per_minute: 3,
+            ..Default::default()
+        });
+        let picked = (0..50)
+            .filter(|_| s.pick(&[d(0.45)], false).is_some())
+            .count();
+        assert_eq!(picked, 3, "bucket starts full, refills slowly");
+    }
+
+    #[test]
+    fn confident_frames_are_not_sampled() {
+        let mut s = Sampler::new(ActiveLearningConfig::default());
+        assert!(s.pick(&[d(0.95)], false).is_none());
+        assert!(s.pick(&[], false).is_none());
+    }
+
+    #[test]
+    fn drift_samples_once_per_interval() {
+        let mut s = Sampler::new(ActiveLearningConfig::default());
+        assert_eq!(s.pick(&[d(0.9)], true).map(|p| p.0), Some("drift"));
+        assert!(s.pick(&[d(0.9)], true).is_none());
+    }
+
+    #[test]
+    fn slot_keeps_only_newest() {
+        let slot = Slot::new();
+        let mk = |seq| Frame {
+            seq,
+            captured: Instant::now(),
+            ts_ms: 0,
+            image: RgbImage::new(1, 1),
+            truth: None,
+        };
+        assert!(!slot.put(mk(1)));
+        assert!(slot.put(mk(2)));
+        assert_eq!(slot.take().unwrap().seq, 2);
+        slot.close();
+        assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn resize_keeps_aspect() {
+        let r = resize_max(RgbImage::new(1280, 720), 640);
+        assert_eq!(r.dimensions(), (640, 360));
+        let r = resize_max(RgbImage::new(320, 240), 640);
+        assert_eq!(r.dimensions(), (320, 240));
+    }
+}

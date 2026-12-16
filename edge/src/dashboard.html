@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lineside</title>
+<style>
+  :root { color-scheme: dark; --bg:#111418; --card:#1a1f26; --ink:#e6e8eb; --soft:#8a939e; --ok:#28dc5a; --nok:#f03232; --warn:#fac81e; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.4 system-ui, sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:12px; }
+  img { width:100%; border-radius:8px; background:#000; display:block; }
+  .row { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:10px; }
+  .k { background:var(--card); border-radius:8px; padding:8px 10px; }
+  .k b { display:block; font-size:22px; font-variant-numeric:tabular-nums; }
+  .k span { color:var(--soft); font-size:12px; }
+  .ok { color:var(--ok); } .nok { color:var(--nok); } .warn { color:var(--warn); }
+  #health { margin-top:10px; padding:8px 10px; border-radius:8px; background:var(--card); }
+  ul { margin:6px 0 0; padding-left:18px; color:var(--soft); }
+</style>
+</head>
+<body>
+<main>
+  <img id="cam" alt="live view">
+  <div class="row">
+    <div class="k"><b id="ok" class="ok">0</b><span>OK</span></div>
+    <div class="k"><b id="nok" class="nok">0</b><span>NOK</span></div>
+    <div class="k"><b id="fps">0</b><span>fps</span></div>
+    <div class="k"><b id="p99">0</b><span>p99 ms</span></div>
+  </div>
+  <div id="health">loading</div>
+</main>
+<script>
+// Reload the frame only after the previous one arrived, so a slow phone
+// connection never piles up requests.
+const cam = document.getElementById('cam');
+function next() { cam.src = '/snapshot.jpg?t=' + Date.now(); }
+cam.onload = () => setTimeout(next, 150);
+cam.onerror = () => setTimeout(next, 1000);
+next();
+
+async function poll() {
+  try {
+    const s = await (await fetch('/status')).json();
+    document.getElementById('ok').textContent = s.parts.ok;
+    document.getElementById('nok').textContent = s.parts.nok;
+    document.getElementById('fps').textContent = s.fps.toFixed(1);
+    document.getElementById('p99').textContent = Math.round(s.latency_ms.end_to_end.p99_ms);
+    const h = s.health, el = document.getElementById('health');
+    el.className = h.status === 'ok' ? 'ok' : (h.status === 'degraded' ? 'warn' : 'nok');
+    el.innerHTML = '<b>' + h.status.toUpperCase() + '</b> · drift: ' + s.drift_state +
+      ' · labeling queue: ' + s.active_learning.spool.queued +
+      (h.problems.length ? '<ul>' + h.problems.map(p => '<li>' + p + '</li>').join('') + '</ul>' : '');
+  } catch (e) { /* node restarting */ }
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>
