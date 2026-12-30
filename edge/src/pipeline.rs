@@ -326,7 +326,7 @@ impl Worker {
             .iter()
             .filter(|d| d.confidence >= min_conf)
             .fold((0u32, 0f64), |(n, s), d| (n + 1, s + d.confidence as f64));
-        let mean_conf = (n > 0).then(|| sum / n as f64);
+        let mean_conf = (n > 0).then_some(sum / n as f64);
         let (raised, drifting) = {
             let mut m = lock(&self.shared.drift);
             let raised = m.update(
