@@ -23,7 +23,9 @@ fn conveyor_demo_counts_parts_and_detects_lighting_drift() {
     cfg.source = SourceConfig::Synthetic {
         fps: 30.0,
         defect_rate: 0.5,
-        lighting_drop_after_s: Some(4.0),
+        // Late enough that a slow CI runner (8 fps seen) has its 40 baseline frames
+        // before the light changes, otherwise it learns the dimmed light as normal.
+        lighting_drop_after_s: Some(10.0),
         seed: 5,
     };
     cfg.detector = DetectorConfig::Mock { latency_ms: 2 };
@@ -37,14 +39,17 @@ fn conveyor_demo_counts_parts_and_detects_lighting_drift() {
     let node = Node::start(cfg).expect("node starts");
     let addr = node.api_addr;
 
-    // Wait for parts to be counted (first part crosses the line after ~2.5 s).
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Wait for parts to be counted (first part crosses the line after ~2.5 s) and
+    // for the brightness alert itself: the belt fills up after the baseline, so
+    // detections per frame may raise the drift state before the light changes.
+    let deadline = Instant::now() + Duration::from_secs(40);
     let mut status;
     loop {
         status = get_json(&addr, "/status");
         let parts =
             status["parts"]["ok"].as_u64().unwrap() + status["parts"]["nok"].as_u64().unwrap();
-        if parts >= 2 && status["drift_state"] == "drift" {
+        let dimmed = get_json(&addr, "/drift")["signals"][0]["over_threshold"] == true;
+        if parts >= 2 && dimmed && status["drift_state"] == "drift" {
             break;
         }
         assert!(
